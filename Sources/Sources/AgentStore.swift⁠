@@ -1,0 +1,82 @@
+import Foundation
+import SwiftUI
+import Combine
+import AVFoundation
+
+struct VoicemailItem: Identifiable, Codable {
+    let id: String
+    let title: String
+    let message: String
+    let audioBase64: String?
+    let requiresApproval: Bool
+    var status: String // "pending", "approved", "rejected", "read"
+    let createdAt: String
+}
+
+class AgentStore: NSObject, ObservableObject {
+    @Published var serverURL: String = UserDefaults.standard.string(forKey: "serverURL") ?? "http://127.0.0.1:8000" {
+        didSet { UserDefaults.standard.set(serverURL, forKey: "serverURL") }
+    }
+    @Published var authToken: String = UserDefaults.standard.string(forKey: "authToken") ?? "" {
+        didSet { UserDefaults.standard.set(authToken, forKey: "authToken") }
+    }
+    @Published var voicemails: [VoicemailItem] = []
+    @Published var isInCall: Bool = false
+    @Published var statusText: String = "جاهز"
+    @Published var lastReply: String = ""
+
+    private var audioPlayer: AVAudioPlayer?
+
+    func fetchVoicemails() async {
+        guard let url = URL(string: "\(serverURL)/api/voicemails") else { return }
+        var req = URLRequest(url: url)
+        if !authToken.isEmpty { req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization") }
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            let items = try JSONDecoder().decode([VoicemailItem].self, from: data)
+            await MainActor.run {
+                self.voicemails = items
+                self.statusText = "تم التحديث"
+            }
+        } catch {
+            await MainActor.run { self.statusText = "تعذر جلب الرسائل" }
+        }
+    }
+
+    func sendDecision(id: String, decision: String, replyText: String = "") async {
+        guard let url = URL(string: "\(serverURL)/api/voicemails/\(id)/respond") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !authToken.isEmpty { req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization") }
+        let body: [String: Any] = ["decision": decision, "reply": replyText]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await URLSession.shared.data(for: req)
+        await fetchVoicemails()
+    }
+
+    func sendMessageToAI(_ text: String) async {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let url = URL(string: "\(serverURL)/api/talk") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !authToken.isEmpty { req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization") }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["message": text])
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let reply = json["reply"] as? String {
+                await MainActor.run { self.lastReply = reply }
+            }
+        } catch {
+            await MainActor.run { self.lastReply = "خطأ في الاتصال بالسيرفر" }
+        }
+    }
+
+    func playAudio(base64String: String?) {
+        guard let base64String, let data = Data(base64Encoded: base64String) else { return }
+        audioPlayer = try? AVAudioPlayer(data: data)
+        audioPlayer?.play()
+    }
+}
